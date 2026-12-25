@@ -142,6 +142,9 @@ except:
 
 if args.cpu:
     cpu_state = CPUState.CPU
+elif cpu_state == CPUState.GPU and not (torch.cuda.is_available() or xpu_available or npu_available or mlu_available or ixuca_available):
+    logging.warning("No supported GPU found, running on CPU.")
+    cpu_state = CPUState.CPU
 
 def is_intel_xpu():
     global cpu_state
