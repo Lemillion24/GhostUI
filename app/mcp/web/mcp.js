@@ -3,6 +3,7 @@ import { app } from "../../scripts/app.js";
 
 async function answer({ action, name, workflow, api_workflow }) {
     if (action === "open") {
+        await app.refreshComboInNodes(); // the workflow may use files added since the page was loaded
         if (api_workflow) {
             await app.loadApiJson(api_workflow, name);
             await app.extensionManager.command.execute("Comfy.Canvas.FitView");
