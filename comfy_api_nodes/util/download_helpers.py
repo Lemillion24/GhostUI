@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import contextlib
 import uuid
 from io import BytesIO
@@ -14,7 +15,7 @@ from comfy_api.latest import IO as COMFY_IO
 from comfy_api.latest import InputImpl, Types
 from folder_paths import get_output_directory
 
-from . import request_logger
+from . import openrouter, request_logger
 from ._helpers import (
     default_base_url,
     diagnose_connectivity,
@@ -61,9 +62,19 @@ async def download_url_to_bytesio(
     if not isinstance(dest, (str, Path)) and not hasattr(dest, "write"):
         raise ValueError("dest must be a path (str|Path) or a binary-writable object providing .write().")
 
+    if url.startswith("data:"):
+        content = base64.b64decode(url.partition(",")[2])
+        if isinstance(dest, (str, Path)):
+            Path(dest).write_bytes(content)
+        else:
+            dest.write(content)
+            if isinstance(dest, BytesIO):
+                dest.seek(0)
+        return
+
     attempt = 0
     delay = retry_delay
-    headers: dict[str, str] = {}
+    headers: dict[str, str] = openrouter.auth_headers() if openrouter.is_openrouter_url(url) else {}
 
     parsed_url = urlparse(url)
     if not parsed_url.scheme and not parsed_url.netloc:  # is URL relative?

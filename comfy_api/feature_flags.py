@@ -33,7 +33,7 @@ CLI_FEATURE_FLAG_REGISTRY: dict[str, FeatureFlagInfo] = {
     },
     "partner_run_gate_enabled": {
         "type": "bool",
-        "default": True,
+        "default": False,
         "description": "Gate the local Run button behind sign-in when the graph contains partner nodes",
     },
     "partner_node_token": {

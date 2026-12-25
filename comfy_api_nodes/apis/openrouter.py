@@ -59,11 +59,46 @@ class OpenRouterChatRequest(BaseModel):
 
 class OpenRouterImageRequest(BaseModel):
     model: str = Field(...)
-    prompt: str = Field(...)
+    prompt: str | None = Field(None)
     aspect_ratio: str | None = Field(None)
     size: str | None = Field(None)
+    resolution: str | None = Field(None)
+    quality: str | None = Field(None)
+    background: str | None = Field(None)
+    n: int | None = Field(None)
+    seed: int | None = Field(None)
     input_references: list[OpenRouterImageContent] | None = Field(None)
     stream: bool = Field(False)
+
+
+class OpenRouterFrameImage(OpenRouterImageContent):
+    frame_type: Literal["first_frame", "last_frame"] = Field(...)
+
+
+class OpenRouterAudioUrl(BaseModel):
+    url: str = Field(...)
+
+
+class OpenRouterAudioContent(BaseModel):
+    type: Literal["audio_url"] = "audio_url"
+    audio_url: OpenRouterAudioUrl = Field(...)
+
+
+class OpenRouterVideoRequest(BaseModel):
+    model: str = Field(...)
+    prompt: str | None = Field(None)
+    aspect_ratio: str | None = Field(None)
+    resolution: str | None = Field(None)
+    quality: str | None = Field(None)
+    duration: int | None = Field(None)
+    generate_audio: bool | None = Field(None)
+    seed: int | None = Field(None)
+    frame_images: list[OpenRouterFrameImage] | None = Field(None)
+    input_references: list[OpenRouterImageContent | OpenRouterAudioContent] | None = Field(None)
+
+
+class OpenRouterVideoResponse(BaseModel):
+    url: str = Field(...)
 
 
 class OpenRouterUsage(BaseModel):

@@ -2787,10 +2787,12 @@ async def _happywan_generate(
             ),
         ),
     )
-    return IO.NodeOutput(
-        await download_url_to_video_output(response.output.video_url),
-        await download_url_to_image_tensor(response.output.last_frame_url),
-    )
+    video = await download_url_to_video_output(response.output.video_url)
+    if response.output.last_frame_url:
+        last_frame = await download_url_to_image_tensor(response.output.last_frame_url)
+    else:
+        last_frame = video.get_components().images[-1:]
+    return IO.NodeOutput(video, last_frame)
 
 
 class HappyWanReferenceToVideoApi(IO.ComfyNode):

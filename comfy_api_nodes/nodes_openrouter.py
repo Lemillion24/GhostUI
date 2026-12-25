@@ -1,19 +1,26 @@
-"""API Nodes for OpenRouter chat completions: LLM text generation and image generation."""
+"""API Nodes for OpenRouter: text, image and video generation."""
 
 import base64
+import os
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 from typing_extensions import override
 
+import nodes
+from comfy_api import feature_flags
 from comfy_api.latest import IO, ComfyExtension, Input
+from comfy_api_nodes.apis import openrouter_models
 from comfy_api_nodes.apis.openrouter import (
+    OpenRouterAudioContent,
+    OpenRouterAudioUrl,
     OpenRouterChatRequest,
     OpenRouterChatResponse,
     OpenRouterContentBlock,
     OpenRouterError,
+    OpenRouterFrameImage,
     OpenRouterImageContent,
     OpenRouterImageData,
     OpenRouterImageRequest,
@@ -23,17 +30,22 @@ from comfy_api_nodes.apis.openrouter import (
     OpenRouterReasoningConfig,
     OpenRouterTextContent,
     OpenRouterVideoContent,
+    OpenRouterVideoRequest,
+    OpenRouterVideoResponse,
     OpenRouterVideoUrl,
     OpenRouterWebSearchOptions,
 )
 from comfy_api_nodes.util import (
     bytesio_to_image_tensor,
     download_url_to_image_tensor,
+    download_url_to_video_output,
     get_fs_object_size,
     get_image_dimensions,
     get_number_of_images,
+    openrouter,
     pad_images_to_common_channels,
     router_op,
+    upload_audio_to_comfyapi,
     upload_images_to_comfyapi,
     upload_video_to_comfyapi,
     validate_image_aspect_ratio,
@@ -41,8 +53,8 @@ from comfy_api_nodes.util import (
     validate_string,
     validate_video_duration,
 )
-
-
+from comfy_api_nodes.util.openrouter_prices import prices_route
+from server import PromptServer
 
 Profile = Literal["standard", "reasoning", "frontier_reasoning", "always_reasoning", "perplexity", "perplexity_reasoning"]
 
@@ -495,6 +507,23 @@ _IMAGE_REFERENCE_MAX_PIXELS = 2048 * 2048
 _IMAGE_REFERENCE_TEXT_OVERHEAD_TOKENS = 256
 
 
+_VIDEO_MAX_REFERENCES = 9
+_OTHER_MODEL = "other model"
+_OTHER_ASPECT_RATIOS = ["1:1", "4:3", "3:4", "3:2", "2:3", "16:9", "9:16", "21:9", "9:21"]
+_OTHER_IMAGE_SETTINGS = {
+    "aspect_ratio": _OTHER_ASPECT_RATIOS,
+    "resolution": ["auto", "1K", "2K", "4K"],
+    "references": (0, 10),
+}
+_OTHER_VIDEO_SETTINGS = {
+    "aspect_ratio": _OTHER_ASPECT_RATIOS,
+    "resolution": ["auto", "480p", "720p", "1080p", "2K", "4K"],
+    "duration": range(1, 61),
+    "frames": ["first_frame", "last_frame"],
+    "generate_audio": True,
+}
+
+
 def _image_tokens(width: int, height: int) -> int:
     return width * height // 1024
 
@@ -535,19 +564,172 @@ def _image_model_option(spec: _ImageModelSpec) -> IO.DynamicCombo.Option:
                 tooltip=f"Up to {_IMAGE_MAX_REFERENCES} reference images for image-guided editing; "
                 "a batched input counts once per image.",
             ),
-            IO.Int.Input(
-                "seed",
-                default=42,
-                min=0,
-                max=2147483647,
-                step=1,
-                display_mode=IO.NumberDisplay.number,
-                control_after_generate=True,
-                tooltip="Seed to determine if node should re-run; the API has no seed, "
-                "so actual results are nondeterministic regardless of this value.",
-            ),
         ],
     )
+
+
+def _auto_first(values: list[str]) -> list[str]:
+    return ["auto", *(value for value in values if value != "auto")]
+
+
+def _common_options(settings: dict[str, Any]) -> list:
+    """Inputs that the image and video models share, limited to what the model accepts."""
+    options = [
+        IO.String.Input("prompt", multiline=True, default="", tooltip="Describes the result, or the edit to apply."),
+    ]
+    if "aspect_ratio" in settings:
+        options.append(
+            IO.Combo.Input(
+                "aspect_ratio",
+                options=_auto_first(settings["aspect_ratio"]),
+                tooltip="'auto' lets the model choose, usually from the connected images.",
+            )
+        )
+    if "resolution" in settings:
+        resolutions = settings["resolution"]
+        default = next((r for r in ("auto", "1K", "720p") if r in resolutions), resolutions[0])
+        options.append(
+            IO.Combo.Input("resolution", options=resolutions, default=default, tooltip="Higher resolutions cost more.")
+        )
+    if "quality" in settings:
+        options.append(
+            IO.Combo.Input(
+                "quality",
+                options=settings["quality"],
+                default="auto" if "auto" in settings["quality"] else "high",
+                tooltip="Higher qualities cost more.",
+            )
+        )
+    return options
+
+
+def _seed_input() -> IO.Int.Input:
+    return IO.Int.Input(
+        "seed",
+        default=42,
+        min=0,
+        max=2147483647,
+        control_after_generate=True,
+        optional=True,
+        tooltip="The same seed gives similar results. For the models that have no seed, "
+        "changing the value only makes the node run again.",
+    )
+
+
+def _reference_option(name: str, minimum: int, maximum: int, tooltip: str) -> IO.Autogrow.Input:
+    return IO.Autogrow.Input(
+        name,
+        template=IO.Autogrow.TemplateNames(
+            IO.Image.Input("image"), names=[f"image_{i}" for i in range(1, maximum + 1)], min=minimum
+        ),
+        tooltip=tooltip,
+    )
+
+
+def _other_model_id() -> IO.String.Input:
+    return IO.String.Input(
+        "model_id",
+        default="",
+        tooltip="Id of any model listed on https://openrouter.ai/models, such as google/veo-3.1. "
+        "The settings the model does not have are ignored, or refused by OpenRouter.",
+    )
+
+
+def _image_option(slug: str, settings: dict[str, Any]) -> IO.DynamicCombo.Option:
+    if slug in _IMAGE_MODELS_BY_SLUG:
+        return _image_model_option(_IMAGE_MODELS_BY_SLUG[slug])
+    options = _common_options(settings)
+    if slug == _OTHER_MODEL:
+        options.insert(0, _other_model_id())
+    if "background" in settings:
+        options.append(IO.Combo.Input("background", options=_auto_first(settings["background"]), advanced=True))
+    if "max_images" in settings:
+        options.append(
+            IO.Int.Input("number_of_images", default=1, min=1, max=settings["max_images"], tooltip="Each image is billed.")
+        )
+    if "references" in settings:
+        minimum, maximum = settings["references"]
+        options.append(_reference_option("images", minimum, maximum, "Reference images, or images to edit."))
+    return IO.DynamicCombo.Option(slug, options)
+
+
+def _video_option(slug: str, settings: dict[str, Any]) -> IO.DynamicCombo.Option:
+    options = _common_options(settings)
+    if slug == _OTHER_MODEL:
+        options.insert(0, _other_model_id())
+    durations = settings.get("duration")
+    if isinstance(durations, range):
+        options.append(
+            IO.Int.Input(
+                "duration",
+                default=5 if 5 in durations else durations[0],
+                min=durations[0],
+                max=durations[-1],
+                display_mode=IO.NumberDisplay.slider,
+                tooltip="Length of the video in seconds. Most models bill each second.",
+            )
+        )
+    elif durations:
+        options.append(
+            IO.Combo.Input(
+                "duration", options=[str(d) for d in durations], tooltip="Length of the video in seconds."
+            )
+        )
+    if settings.get("generate_audio"):
+        options.append(IO.Boolean.Input("generate_audio", default=True, tooltip="Generate a soundtrack with the video."))
+    for frame in settings.get("frames", []):
+        options.append(IO.Image.Input(frame, optional=not settings.get("needs_first_frame")))
+    if settings.get("audio_input"):
+        options.append(
+            IO.Audio.Input(
+                "audio",
+                optional="frames" in settings,
+                tooltip="Speech or sound that drives the video. Ignored when a first frame is connected.",
+            )
+        )
+    options.append(
+        _reference_option(
+            "reference_images",
+            0,
+            _VIDEO_MAX_REFERENCES,
+            "Images of a character, an object or a style to use in the video. "
+            "Not every model takes them, and they are ignored when a first or last frame is connected.",
+        )
+    )
+    return IO.DynamicCombo.Option(slug, options)
+
+
+def _catalog_model(model: dict) -> str:
+    if not openrouter.get_api_key():
+        raise ValueError(
+            "This model needs an OpenRouter API key. Add it in Settings > OpenRouter or in the OPENROUTER_API_KEY "
+            "environment variable."
+        )
+    slug = model["model"]
+    if slug == _OTHER_MODEL:
+        slug = model["model_id"].strip()
+        validate_string(slug, field_name="model_id", min_length=1)
+    return slug
+
+
+def _unless_auto(value: str | None) -> str | None:
+    return None if value == "auto" else value
+
+
+def _connected_images(images: dict[str, torch.Tensor] | None) -> list[torch.Tensor]:
+    return [image for batch in (images or {}).values() if batch is not None for image in batch]
+
+
+async def _image_blocks(cls: type[IO.ComfyNode], images: list[torch.Tensor]) -> list[OpenRouterImageContent]:
+    urls = await upload_images_to_comfyapi(
+        cls,
+        [image[..., :3] for image in images],
+        max_images=len(images),
+        mime_type="image/png",
+        total_pixels=_IMAGE_REFERENCE_MAX_PIXELS,
+        wait_label="Uploading reference images",
+    )
+    return [OpenRouterImageContent(image_url=OpenRouterImageUrl(url=url)) for url in urls]
 
 
 def _image_price_badge_jsonata() -> str:
@@ -591,7 +773,7 @@ def _image_price_badge_jsonata() -> str:
         '    "type": "usd",\n'
         '    "usd": ($promptTokens * $r[0] + $out * $r[2]) * 1.43 / 1000000,\n'
         '    "format": {"approximate": true}\n'
-        '  }) : {"type": "text", "text": "Token-based"}\n'
+        '  }) : {"type": "text", "text": "Needs an OpenRouter key"}\n'
         ")"
     )
 
@@ -605,16 +787,19 @@ class OpenRouterImageNode(IO.ComfyNode):
             display_name="OpenRouter Image",
             category="partner/image/OpenRouter",
             description=(
-                "Generate or edit images through OpenRouter with Microsoft's MAI-Image-2.6 models: "
-                "text to image, or image-guided editing with up to five reference images, "
-                "in seven aspect ratios at 1K or 1.5K."
+                "Generate or edit images with any image model of OpenRouter. "
+                "All models but Microsoft's MAI-Image-2.6 need your own OpenRouter API key."
             ),
             inputs=[
                 IO.DynamicCombo.Input(
                     "model",
-                    options=[_image_model_option(spec) for spec in IMAGE_MODELS],
+                    options=[
+                        *(_image_option(*model) for model in openrouter_models.IMAGE_MODELS.items()),
+                        _image_option(_OTHER_MODEL, _OTHER_IMAGE_SETTINGS),
+                    ],
                     tooltip="The OpenRouter image model used to generate the image.",
                 ),
+                _seed_input(),
             ],
             outputs=[IO.Image.Output()],
             hidden=[
@@ -633,10 +818,10 @@ class OpenRouterImageNode(IO.ComfyNode):
         )
 
     @classmethod
-    async def execute(cls, model: dict) -> IO.NodeOutput:
+    async def execute(cls, model: dict, seed: int = 42) -> IO.NodeOutput:
         slug: str = model["model"]
         if slug not in _IMAGE_MODELS_BY_SLUG:
-            raise ValueError(f"Unknown OpenRouter model: {slug}")
+            return await cls._execute_catalog_model(model, seed)
         prompt: str = model["prompt"]
         validate_string(prompt, strip_whitespace=True, min_length=1)
         prompt_length = len(prompt.encode("utf-16-le")) // 2
@@ -651,26 +836,12 @@ class OpenRouterImageNode(IO.ComfyNode):
             width, height = _IMAGE_SIZES[model["resolution"]][aspect_ratio]
             size = f"{width}x{height}"
 
-        reference_images = [
-            image for images in (model.get("images") or {}).values() if images is not None for image in images
-        ]
+        reference_images = _connected_images(model.get("images"))
         if len(reference_images) > _IMAGE_MAX_REFERENCES:
             raise ValueError(
                 f"A maximum of {_IMAGE_MAX_REFERENCES} reference images is supported; got {len(reference_images)} "
                 "(a batched input counts once per image)."
             )
-        input_references: list[OpenRouterImageContent] | None = None
-        if reference_images:
-            urls = await upload_images_to_comfyapi(
-                cls,
-                [image[..., :3] for image in reference_images],
-                max_images=_IMAGE_MAX_REFERENCES,
-                mime_type="image/png",
-                total_pixels=_IMAGE_REFERENCE_MAX_PIXELS,
-                wait_label="Uploading reference images",
-            )
-            input_references = [OpenRouterImageContent(image_url=OpenRouterImageUrl(url=url)) for url in urls]
-
         response = await router_op(
             cls,
             "openrouter/images",
@@ -680,16 +851,115 @@ class OpenRouterImageNode(IO.ComfyNode):
                 prompt=prompt,
                 aspect_ratio=aspect_ratio if size is None else None,
                 size=size,
-                input_references=input_references,
+                input_references=await _image_blocks(cls, reference_images) if reference_images else None,
+            ),
+        )
+        return IO.NodeOutput(await _extract_images(cls, response))
+
+    @classmethod
+    async def _execute_catalog_model(cls, model: dict, seed: int) -> IO.NodeOutput:
+        slug = _catalog_model(model)
+        images = _connected_images(model.get("images"))
+        if not images:
+            validate_string(model["prompt"], strip_whitespace=True, min_length=1)
+        response = await router_op(
+            cls,
+            "openrouter/images",
+            response_model=OpenRouterImageResponse,
+            data=OpenRouterImageRequest(
+                model=slug,
+                prompt=model["prompt"] or None,
+                aspect_ratio=_unless_auto(model.get("aspect_ratio")),
+                resolution=_unless_auto(model.get("resolution")),
+                quality=model.get("quality"),
+                background=model.get("background"),
+                n=model.get("number_of_images"),
+                seed=seed,
+                input_references=await _image_blocks(cls, images) if images else None,
             ),
         )
         return IO.NodeOutput(await _extract_images(cls, response))
 
 
+class OpenRouterVideoNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="OpenRouterVideoNode",
+            display_name="OpenRouter Video",
+            category="partner/video/OpenRouter",
+            description=(
+                "Generate videos with the video models of OpenRouter, from a text, a first and last frame or "
+                "reference images. Needs your own OpenRouter API key."
+            ),
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        *(_video_option(*model) for model in openrouter_models.VIDEO_MODELS.items()),
+                        _video_option(_OTHER_MODEL, _OTHER_VIDEO_SETTINGS),
+                    ],
+                    tooltip="The OpenRouter video model used to generate the video.",
+                ),
+                _seed_input(),
+            ],
+            outputs=[IO.Video.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+        )
+
+    @classmethod
+    async def execute(cls, model: dict, seed: int = 42) -> IO.NodeOutput:
+        slug = _catalog_model(model)
+        frames = {name: model[name] for name in ("first_frame", "last_frame") if model.get(name) is not None}
+        references = _connected_images(model.get("reference_images"))
+        audio = model.get("audio")
+        if not frames and not references and audio is None:
+            validate_string(model["prompt"], strip_whitespace=True, min_length=1)
+
+        frame_blocks = await _image_blocks(cls, [image[0] for image in frames.values()]) if frames else []
+        reference_blocks = await _image_blocks(cls, references) if references else []
+        if audio is not None:
+            url = await upload_audio_to_comfyapi(cls, audio)
+            reference_blocks.append(OpenRouterAudioContent(audio_url=OpenRouterAudioUrl(url=url)))
+        response = await router_op(
+            cls,
+            "openrouter/videos",
+            response_model=OpenRouterVideoResponse,
+            data=OpenRouterVideoRequest(
+                model=slug,
+                prompt=model["prompt"] or None,
+                aspect_ratio=_unless_auto(model.get("aspect_ratio")),
+                resolution=_unless_auto(model.get("resolution")),
+                quality=model.get("quality"),
+                duration=int(model["duration"]) if "duration" in model else None,
+                generate_audio=model.get("generate_audio"),
+                seed=seed,
+                frame_images=[
+                    OpenRouterFrameImage(image_url=block.image_url, frame_type=name)
+                    for name, block in zip(frames, frame_blocks)
+                ] or None,
+                input_references=reference_blocks or None,
+            ),
+        )
+        return IO.NodeOutput(await download_url_to_video_output(response.url))
+
+
 class OpenRouterExtension(ComfyExtension):
     @override
+    async def on_load(self) -> None:
+        nodes.EXTENSION_WEB_DIRS["openrouter"] = os.path.join(os.path.dirname(__file__), "web")
+        feature_flags.set_server_feature("openrouter_key_in_environment", bool(os.environ.get(openrouter.API_KEY_ENV)))
+        PromptServer.instance.routes.post("/openrouter/prices")(prices_route)
+
+    @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
-        return [OpenRouterLLMNode, OpenRouterImageNode]
+        return [OpenRouterLLMNode, OpenRouterImageNode, OpenRouterVideoNode]
 
 
 async def comfy_entrypoint() -> OpenRouterExtension:

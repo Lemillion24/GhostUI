@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import mimetypes
 import time
 import uuid
 from io import BytesIO
@@ -12,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from comfy_api.latest import IO, Input, Types
 
-from . import request_logger
+from . import openrouter, request_logger
 from ._helpers import diagnose_connectivity, is_processing_interrupted, sleep_with_interrupt
 from .client import (
     ApiEndpoint,
@@ -199,7 +200,13 @@ async def upload_file_to_comfyapi(
     wait_label: str | None = "Uploading",
     progress_origin_ts: float | None = None,
 ) -> str:
-    """Uploads a single file to ComfyUI API and returns its download URL."""
+    """Uploads a single file to ComfyUI API and returns its download URL.
+
+    OpenRouter has no public file storage, so with an OpenRouter key the file is returned inline as a data URL.
+    """
+    if openrouter.get_api_key():
+        mime_type = upload_mime_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        return openrouter.bytes_to_data_url(mime_type, file_bytes_io.getvalue())
     if upload_mime_type is None:
         request_object = UploadRequest(file_name=filename)
     else:

@@ -96,6 +96,7 @@ from comfy_api_nodes.util import (
     downscale_video_to_max_pixels,
     get_number_of_images,
     image_tensor_pair_to_batch,
+    openrouter,
     poll_op,
     router_op,
     sync_op,
@@ -423,6 +424,8 @@ async def _seedance_virtual_library_upload_image_asset(
 ) -> str:
     """Upload an image into the caller's per-customer Seedance virtual library."""
     public_url = await upload_image_to_comfyapi(cls, image, wait_label=wait_label)
+    if openrouter.get_api_key():
+        return public_url
     normalized = image.detach().cpu().contiguous().to(torch.float32)
     digest = hashlib.sha256()
     digest.update(str(tuple(normalized.shape)).encode("utf-8"))
@@ -445,10 +448,12 @@ async def _seedance_virtual_library_upload_video_asset(
     *,
     wait_label: str = "Uploading video",
 ) -> str:
+    public_url = await upload_video_to_comfyapi(cls, video, wait_label=wait_label)
+    if openrouter.get_api_key():
+        return public_url
     buf = BytesIO()
     video.save_to(buf, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264)
     video_hash = hashlib.sha256(buf.getbuffer()).hexdigest()
-    public_url = await upload_video_to_comfyapi(cls, video, wait_label=wait_label)
     create_resp = await sync_op(
         cls,
         ApiEndpoint(path="/proxy/seedance/virtual-library/assets", method="POST"),
@@ -464,7 +469,7 @@ def get_image_url_from_response(response: ImageTaskCreationResponse) -> str:
         error_msg = f"ByteDance request failed. Code: {response.error['code']}, message: {response.error['message']}"
         logging.info(error_msg)
         raise RuntimeError(error_msg)
-    logging.info("ByteDance task succeeded, image URL: %s", response.data[0]["url"])
+    logging.info("ByteDance task succeeded, image URL: %.200s", response.data[0]["url"])
     return response.data[0]["url"]
 
 

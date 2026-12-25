@@ -16,9 +16,11 @@ from comfy_api_nodes.apis.krea import (
 from comfy_api_nodes.util import (
     ApiEndpoint,
     download_url_to_image_tensor,
+    openrouter,
     router_op,
     sync_op,
     tensor_to_bytesio,
+    upload_file_to_comfyapi,
     validate_string,
 )
 
@@ -30,6 +32,8 @@ class KreaIO:
 async def _upload_image_to_krea_assets(cls: type[IO.ComfyNode], image: Input.Image, total_pixels: int) -> str:
     """Upload an image to Krea's /assets endpoint and return the Krea-hosted image URL."""
     img_io = tensor_to_bytesio(image, total_pixels=total_pixels, mime_type="image/png")
+    if openrouter.get_api_key():
+        return await upload_file_to_comfyapi(cls, img_io, img_io.name, "image/png")
     response = await sync_op(
         cls,
         endpoint=ApiEndpoint(path="/proxy/krea/assets", method="POST"),

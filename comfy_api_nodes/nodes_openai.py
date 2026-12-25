@@ -1542,16 +1542,15 @@ class OpenAIChatNode(IO.ComfyNode):
                 **(advanced_options.model_dump(exclude_none=True) if advanced_options else {}),
             ),
         )
-        response_id = create_response.id
-
-        # Get result output
-        result_response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"{RESPONSES_ENDPOINT}/{response_id}"),
-            response_model=OpenAIResponse,
-            status_extractor=lambda response: response.status,
-            completed_statuses=["incomplete", "completed"],
-        )
+        result_response = create_response
+        if create_response.status not in ("incomplete", "completed"):
+            result_response = await poll_op(
+                cls,
+                ApiEndpoint(path=f"{RESPONSES_ENDPOINT}/{create_response.id}"),
+                response_model=OpenAIResponse,
+                status_extractor=lambda response: response.status,
+                completed_statuses=["incomplete", "completed"],
+            )
         return IO.NodeOutput(cls.get_text_from_message_content(cls.get_message_content_from_response(result_response)))
 
 

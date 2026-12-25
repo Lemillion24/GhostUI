@@ -26,6 +26,7 @@ from comfy_execution.graph_utils import is_link
 from comfy_execution.utils import get_executing_context
 from comfyui_version import __version__ as comfyui_version
 
+from . import openrouter
 from .common_exceptions import ProcessingInterrupted
 
 _HAS_PCT_ESC = re.compile(r"%[0-9A-Fa-f]{2}")  # any % followed by 2 hex digits
@@ -220,9 +221,16 @@ def get_comfy_api_headers(node_cls: type[IO.ComfyNode]) -> dict[str, str]:
     set and new shared headers only need to be added in one place. Intended for
     relative/cloud URLs resolved against ``default_base_url()``; because the result
     includes auth, callers must not attach it to arbitrary absolute/presigned URLs.
+
+    With an OpenRouter key nothing may go to the Comfy API, including from nodes that send requests on their own.
     """
+    if openrouter.get_api_key():
+        raise openrouter.NotOnOpenRouter(openrouter.NOT_AVAILABLE)
+    auth_header = get_auth_header(node_cls)
+    if not auth_header:
+        raise ValueError(openrouter.KEY_NEEDED)
     headers = {
-        **get_auth_header(node_cls),
+        **auth_header,
         "Comfy-Env": get_deploy_environment(),
         "Comfy-Usage-Source": get_usage_source(node_cls),
         "Comfy-Core-Version": comfyui_version,

@@ -26,7 +26,7 @@ from comfy.model_management import (
 from comfy_api.latest import IO
 from server import PromptServer
 
-from . import request_logger
+from . import openrouter, request_logger
 from ._helpers import (
     _retry_after_wait,
     default_base_url,
@@ -128,6 +128,12 @@ ESTIMATE_SOURCE_HEADER = "X-Comfy-Estimate-Source"
 
 _credits_used_by_execution: "weakref.WeakKeyDictionary[type, float]" = weakref.WeakKeyDictionary()
 """Last PRICE_CREDITS_HEADER value per node execution, keyed by the node's per-execution class clone."""
+
+_openrouter_cost_by_execution: "weakref.WeakKeyDictionary[type, float]" = weakref.WeakKeyDictionary()
+"""US dollars OpenRouter charged per node execution. An entry exists as soon as the node uses OpenRouter."""
+
+_openrouter_catalogs: dict[str, dict[str, dict[str, Any]]] = {}
+"""What each OpenRouter model accepts and costs, per endpoint. Reloaded when a model is missing."""
 
 
 @dataclass
@@ -318,6 +324,19 @@ async def sync_op_raw(
       - asset_urls=True: asks the proxy for Comfy-hosted URLs in place of inline media; a JSON {"url": ...}
         answer to an as_binary request is downloaded and returned as the bytes.
     """
+    if not urlparse(endpoint.path).scheme and openrouter.get_api_key():
+        return await _openrouter_op_raw(
+            cls,
+            endpoint,
+            data=data,
+            files=files,
+            timeout=timeout,
+            wait_label=wait_label,
+            final_label_on_success=final_label_on_success,
+            progress_origin_ts=progress_origin_ts,
+            monitor_progress=monitor_progress,
+            max_retries_on_rate_limit=max_retries_on_rate_limit,
+        )
     if isinstance(data, BaseModel):
         data = data.model_dump(exclude_none=True)
         for k, v in list(data.items()):
@@ -603,12 +622,84 @@ async def poll_op_raw(
             await ticker_task
 
 
+async def _openrouter_op_raw(
+    cls: type[IO.ComfyNode],
+    endpoint: ApiEndpoint,
+    *,
+    data: dict[str, Any] | BaseModel | None,
+    files: dict[str, Any] | list[tuple[str, Any]] | None = None,
+    **request_options,
+) -> dict[str, Any]:
+    """Runs a Comfy API request on OpenRouter and returns the answer in the shape the Comfy API would give."""
+    body = data.model_dump(mode="json", exclude_none=True) if isinstance(data, BaseModel) else dict(data or {})
+    for field_name, _, content, content_type in _normalize_files(files or {}):
+        mime_type = content_type if content_type.startswith("image/") else "image/png"
+        body.setdefault(field_name, []).append(openrouter.bytes_to_data_url(mime_type, content))
+    call = openrouter.translate(endpoint.method, endpoint.path, body)
+    if call.path in ("/images", "/videos"):
+        catalog = await openrouter_catalog(cls, call.path, call.body["model"])
+        call.body = openrouter.fit_to_model(call.body, catalog)
+    if openrouter.dry_run.get():
+        raise openrouter.DryRun(cls, call)
+    _openrouter_cost_by_execution.setdefault(cls, 0.0)
+
+    if call.body is None:
+        response = await sync_op_raw(
+            cls, ApiEndpoint(path=call.path, headers=openrouter.auth_headers()), **request_options
+        )
+    else:
+        headers = openrouter.auth_headers()
+        if call.path == "/videos":
+            headers[IDEMPOTENCY_KEY_HEADER] = uuid.uuid4().hex
+        response = await sync_op_raw(
+            cls,
+            ApiEndpoint(path=f"{openrouter.OPENROUTER_API_BASE}{call.path}", method="POST", headers=headers),
+            data=call.body,
+            # Only video jobs have an idempotency key: resending anything else could be billed twice.
+            max_retries=3 if call.path == "/videos" else 0,
+            **request_options,
+        )
+    if call.wait_for_video:
+        response = await poll_op_raw(
+            cls,
+            ApiEndpoint(path=response["polling_url"], headers=openrouter.auth_headers()),
+            status_extractor=lambda r: r["status"],
+            completed_statuses=openrouter.FINISHED_VIDEO_STATUSES,
+            failed_statuses=[],
+            queued_statuses=["pending"],
+            max_poll_attempts=_ROUTER_MAX_POLL_ATTEMPTS,
+        )
+        if response["status"] != "completed":
+            raise Exception(f"OpenRouter video generation failed: {response.get('error') or response['status']}")
+    cost = (response.get("usage") or {}).get("cost") or 0.0
+    _openrouter_cost_by_execution[cls] += cost
+    if call.path == "/images":
+        openrouter.last_image_costs[openrouter.image_settings(call.body)] = cost
+    PromptServer.instance.send_sync("openrouter_cost", {"cost": cost}, PromptServer.instance.client_id)
+    return call.convert(response)
+
+
+async def openrouter_catalog(cls: type[IO.ComfyNode], path: str, model: str) -> dict[str, dict[str, Any]]:
+    if model not in _openrouter_catalogs.get(path, {}):
+        response = await sync_op_raw(
+            cls,
+            ApiEndpoint(path=f"{openrouter.OPENROUTER_API_BASE}{path}/models"),
+            final_label_on_success=None,
+            monitor_progress=False,
+        )
+        fields = ("supported_parameters", "supported_durations", "seed", "generate_audio", "pricing", "pricing_skus")
+        _openrouter_catalogs[path] = {m["id"]: {k: m[k] for k in fields if k in m} for m in response["data"]}
+    return _openrouter_catalogs[path]
+
+
 async def router_op_raw(
     cls: type[IO.ComfyNode],
     model: str,
     *,
     data: dict[str, Any] | BaseModel,
 ) -> dict[str, Any]:
+    if openrouter.get_api_key():
+        return await _openrouter_op_raw(cls, ApiEndpoint(path=f"/v2/models/{model}", method="POST"), data=data)
     requests_path = f"/v2/models/{model}/requests"
     submit = await sync_op_raw(
         cls, ApiEndpoint(path=requests_path, method="POST"), data=data, final_label_on_success=None
@@ -675,7 +766,12 @@ def _display_text(
     if status:
         display_lines.append(f"Status: {status.capitalize() if isinstance(status, str) else status}")
     server_credits = _get_remembered_credits_used(node_cls)
-    if server_credits is not None:
+    openrouter_cost = _openrouter_cost_by_execution.get(node_cls)
+    if openrouter_cost is not None:
+        p = None
+        if openrouter_cost:
+            display_lines.append(f"Price: ${openrouter_cost:.4f}")
+    elif server_credits is not None:
         p = f"{server_credits:,.2f}".rstrip("0").rstrip(".")
     elif price is not None:
         p = f"{float(price) * 211:,.1f}".rstrip("0").rstrip(".")
@@ -901,6 +997,15 @@ def _friendly_http_message(status: int, body: Any) -> str:
         return f"HTTP {status}: Unknown error"
 
 
+def _openrouter_http_message(status: int, body: Any) -> str:
+    if status == 401:
+        return "OpenRouter rejected the API key. Check it in Settings > OpenRouter, or in OPENROUTER_API_KEY."
+    detail = _friendly_http_message(400, body)
+    if status == 402:
+        return f"Not enough OpenRouter credits, add some at https://openrouter.ai/settings/credits. {detail}"
+    return f"OpenRouter {detail}"
+
+
 def _idempotency_error_message(error_type: str, body: Any) -> str:
     if error_type == "idempotency_consumed":
         return (
@@ -990,6 +1095,7 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
     is_comfy_api_request = not parsed_url.scheme and not parsed_url.netloc  # is URL relative?
     if is_comfy_api_request:
         url = urljoin(default_base_url().rstrip("/") + "/", url.lstrip("/"))
+    is_openrouter = openrouter.is_openrouter_url(url)
 
     method = cfg.endpoint.method
     params = _merge_params(cfg.endpoint.query_params, method, cfg.data if method == "GET" else None)
@@ -1218,7 +1324,8 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                             display_callback=_display_time_progress if cfg.monitor_progress else None,
                         )
                         continue
-                    msg = _friendly_http_message(resp.status, body)
+                    describe_error = _openrouter_http_message if is_openrouter else _friendly_http_message
+                    msg = describe_error(resp.status, body)
                     request_logger.log_request_response(
                         operation_id=operation_id,
                         request_method=method,
@@ -1351,7 +1458,7 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                     f"Run fewer API nodes at the same time, wait a minute, and try again."
                 ) from e
             raise ApiServerError(
-                f"The API server at {default_base_url()} is currently unreachable. "
+                f"The API server at {openrouter.OPENROUTER_API_BASE if is_openrouter else default_base_url()} is currently unreachable. "
                 f"The service may be experiencing issues."
             ) from e
         finally:
