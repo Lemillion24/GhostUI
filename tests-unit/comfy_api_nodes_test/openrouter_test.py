@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiohttp import web
+from PIL import Image
 
+import folder_paths
 from comfy.cli_args import args
 
 if not torch.cuda.is_available():
@@ -23,7 +25,10 @@ from comfy_api_nodes.util.download_helpers import download_url_to_bytesio
 
 SEEDANCE_TASKS = "/proxy/byteplus/api/v3/contents/generations/tasks"
 MODELS = {
-    "images": [{"id": "openai/gpt-image-2", "supported_parameters": {"n": {"min": 1, "max": 2}, "quality": {}}}],
+    "images": [
+        {"id": "openai/gpt-image-2", "supported_parameters": {"n": {"min": 1, "max": 2}, "quality": {}}},
+        {"id": "bytedance-seed/seedream-5-5", "supported_parameters": {}},
+    ],
     "videos": [
         {"id": "bytedance/seedance-2.0", "seed": True, "generate_audio": True, "supported_durations": [4, 5],
          "pricing_skus": {"duration_seconds": "0.2"}},
@@ -37,6 +42,7 @@ class FakeOpenRouter:
         self.requests: list[tuple[str, dict]] = []
         self.auth: set[str | None] = set()
         self.video_statuses = ["pending", "completed"]
+        self.image = b"image bytes"
 
     async def handle(self, request: web.Request) -> web.Response:
         path = request.path.removeprefix("/api/v1")
@@ -57,7 +63,7 @@ class FakeOpenRouter:
         if path == "/videos":
             return web.json_response(job, status=202)
         if path == "/images":
-            image = {"b64_json": base64.b64encode(b"image bytes").decode(), "media_type": "image/webp"}
+            image = {"b64_json": base64.b64encode(self.image).decode(), "media_type": "image/webp"}
             return web.json_response({"data": [image], "usage": {"cost": 0.04}})
         return web.json_response({"error": {"message": "no such model"}}, status=400)
 
@@ -251,6 +257,27 @@ def test_image_node_accepts_a_typed_model_id(run, node, monkeypatch):
 
     body = {"model": "openai/gpt-image-2", "prompt": "a cat", "aspect_ratio": "16:9", "stream": False}
     assert run.fake.requests == [("/images", body)]
+
+
+@pytest.mark.parametrize("image_model, is_unmodified", [("bytedance-seed/seedream-5-5", True), ("openai/gpt-image-2", False)])
+def test_seedance_gets_the_unmodified_file_of_seedream(run, node, monkeypatch, tmp_path, image_model, is_unmodified):
+    monkeypatch.setattr(OpenRouterImageNode, "hidden", node.hidden, raising=False)
+    monkeypatch.setattr(OpenRouterVideoNode, "hidden", node.hidden, raising=False)
+    monkeypatch.setattr(nodes_openrouter, "download_url_to_video_output", download_url)
+    monkeypatch.setattr(folder_paths, "temp_directory", str(tmp_path / "temp"))
+    file = BytesIO()
+    Image.effect_noise((64, 48), 80).convert("RGB").save(file, "JPEG", comment=b"signed by the provider")
+    run.fake.image = file.getvalue()
+
+    async def scenario():
+        image = await OpenRouterImageNode.execute({"model": image_model, "prompt": "a woman"})
+        video = {"model": "bytedance/seedance-2.0", "prompt": "she smiles", "duration": 5}
+        await OpenRouterVideoNode.execute({**video, "first_frame": image.args[0]})
+
+    run(scenario)
+    header, sent = run.fake.requests[-1][1]["frame_images"][0]["image_url"]["url"].split(",")
+    assert (base64.b64decode(sent) == file.getvalue()) is is_unmodified
+    assert header == f"data:image/{'jpeg' if is_unmodified else 'png'};base64"
 
 
 @pytest.mark.parametrize("node_class", [OpenRouterImageNode, OpenRouterVideoNode])

@@ -1,14 +1,17 @@
 """API Nodes for OpenRouter: text, image and video generation."""
 
 import base64
+import hashlib
 import os
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Literal
 
 import torch
+from PIL import Image
 from typing_extensions import override
 
+import folder_paths
 import nodes
 from comfy_api import feature_flags
 from comfy_api.latest import IO, ComfyExtension, Input
@@ -745,6 +748,36 @@ async def _image_blocks(cls: type[IO.ComfyNode], images: list[torch.Tensor]) -> 
     return [OpenRouterImageContent(image_url=OpenRouterImageUrl(url=url)) for url in urls]
 
 
+def _seedream_file(image: torch.Tensor) -> str:
+    """Path of the file received from Seedream for an image [H, W, C], if it is one."""
+    pixels = (image.cpu() * 255).round().to(torch.uint8).numpy().tobytes()
+    return os.path.join(folder_paths.get_temp_directory(), "seedream", hashlib.sha256(pixels).hexdigest())
+
+
+def _keep_seedream_files(response: OpenRouterImageResponse, images: torch.Tensor) -> None:
+    for item, image in zip(response.data, images):
+        if item.b64_json and image.shape[-1] == 3:
+            path = _seedream_file(image)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(base64.b64decode(item.b64_json))
+
+
+async def _video_image_blocks(cls: type[IO.ComfyNode], images: list[torch.Tensor]) -> list[OpenRouterImageContent]:
+    """Seedance refuses realistic faces, except in the unmodified file of an image made by Seedream."""
+    blocks = []
+    for image in images:
+        path = _seedream_file(image[..., :3])
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                data = f.read()
+            url = openrouter.bytes_to_data_url(Image.open(BytesIO(data)).get_format_mimetype(), data)
+            blocks.append(OpenRouterImageContent(image_url=OpenRouterImageUrl(url=url)))
+        else:
+            blocks += await _image_blocks(cls, [image])
+    return blocks
+
+
 def _image_price_badge_jsonata() -> str:
     rates_pairs = []
     for spec in IMAGE_MODELS:
@@ -891,7 +924,10 @@ class OpenRouterImageNode(IO.ComfyNode):
                 input_references=await _image_blocks(cls, images) if images else None,
             ),
         )
-        return IO.NodeOutput(await _extract_images(cls, response))
+        result = await _extract_images(cls, response)
+        if slug.startswith("bytedance-seed/seedream"):
+            _keep_seedream_files(response, result)
+        return IO.NodeOutput(result)
 
 
 class OpenRouterVideoNode(IO.ComfyNode):
@@ -935,8 +971,8 @@ class OpenRouterVideoNode(IO.ComfyNode):
         if not frames and not references and audio is None:
             validate_string(model["prompt"], strip_whitespace=True, min_length=1)
 
-        frame_blocks = await _image_blocks(cls, [image[0] for image in frames.values()]) if frames else []
-        reference_blocks = await _image_blocks(cls, references) if references else []
+        frame_blocks = await _video_image_blocks(cls, [image[0] for image in frames.values()])
+        reference_blocks = await _video_image_blocks(cls, references)
         if audio is not None:
             url = await upload_audio_to_comfyapi(cls, audio)
             reference_blocks.append(OpenRouterAudioContent(audio_url=OpenRouterAudioUrl(url=url)))
