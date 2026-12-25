@@ -1,5 +1,7 @@
 import asyncio
 import base64
+import datetime
+import json
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -14,15 +16,17 @@ if not torch.cuda.is_available():
 
 from comfy_api_nodes import nodes_openrouter
 from comfy_api_nodes.nodes_openrouter import OpenRouterImageNode, OpenRouterVideoNode
-from comfy_api_nodes.util import _helpers, client, openrouter, openrouter_prices, upload_helpers
+from comfy_api_nodes.util import _helpers, client, openrouter, openrouter_prices, openrouter_spending, upload_helpers
 from comfy_api_nodes.util.client import ApiEndpoint, poll_op_raw, router_op_raw, sync_op_raw
+from comfy_api_nodes.util.common_exceptions import ProcessingInterrupted
 from comfy_api_nodes.util.download_helpers import download_url_to_bytesio
 
 SEEDANCE_TASKS = "/proxy/byteplus/api/v3/contents/generations/tasks"
 MODELS = {
     "images": [{"id": "openai/gpt-image-2", "supported_parameters": {"n": {"min": 1, "max": 2}, "quality": {}}}],
     "videos": [
-        {"id": "bytedance/seedance-2.0", "seed": True, "generate_audio": True, "supported_durations": [4, 5]},
+        {"id": "bytedance/seedance-2.0", "seed": True, "generate_audio": True, "supported_durations": [4, 5],
+         "pricing_skus": {"duration_seconds": "0.2"}},
         {"id": "alibaba/wan-3.0", "seed": False, "generate_audio": True, "supported_durations": [5]},
     ],
 }
@@ -303,3 +307,80 @@ def test_token_billed_image_uses_the_last_cost(monkeypatch):
     lines = [{"billable": "output_image", "cost_usd": 0.00003, "unit": "token"}]
     assert openrouter_prices.image_price({**body, "prompt": "a dog"}, lines)["text"] == "~$0.067"
     assert openrouter_prices.image_price({**body, "resolution": "4K"}, lines)["text"] == "$30.00/1M image tokens"
+
+
+@pytest.fixture
+def set_budget(tmp_path):
+    (tmp_path / "default").mkdir()
+
+    def _set(dollars):
+        settings = json.dumps({openrouter_spending.DAILY_BUDGET_SETTING: dollars})
+        (tmp_path / "default" / "comfy.settings.json").write_text(settings)
+
+    return _set
+
+
+def seedance_task(node):
+    data = {"model": "dreamina-seedance-2-0-260128", "content": [{"type": "text", "text": "a cat"}], "duration": 5}
+    return sync_op_raw(node, ApiEndpoint(SEEDANCE_TASKS, "POST"), data=data)
+
+
+def test_a_request_over_the_daily_budget_is_not_sent(run, node, set_budget):
+    set_budget(1.5)
+    run(lambda: seedance_task(node))
+    assert openrouter_spending.spent_today() == 1.0  # the estimate, as the video is not finished
+    with pytest.raises(openrouter_spending.OverBudget, match=r"\$1.00 is already used and this request may cost \$1.00"):
+        run(lambda: seedance_task(node))
+    assert len(run.fake.requests) == 1
+
+
+def test_a_finished_video_counts_for_its_real_cost(run, node, set_budget):
+    set_budget(1.5)
+
+    async def scenario():
+        task = await seedance_task(node)
+        for _ in range(2):
+            await sync_op_raw(node, ApiEndpoint(f"{SEEDANCE_TASKS}/{task['id']}"))
+
+    run(scenario)
+    assert openrouter_spending.spent_today() == 0.5
+
+
+@pytest.mark.parametrize("error, spent", [(ProcessingInterrupted("stopped"), 1.0), (Exception("refused"), 0.0)])
+def test_only_an_interrupted_request_keeps_its_estimate(run, node, set_budget, monkeypatch, error, spent):
+    set_budget(1.5)
+    send = client.sync_op_raw
+
+    async def fail(cls, endpoint, **options):
+        if endpoint.method == "POST":
+            raise error
+        return await send(cls, endpoint, **options)
+
+    async def scenario():
+        monkeypatch.setattr(client, "sync_op_raw", fail)
+        await seedance_task(node)
+
+    with pytest.raises(type(error)):
+        run(scenario)
+    assert openrouter_spending.spent_today() == spent
+
+
+def test_spending_is_kept_for_one_day(monkeypatch):
+    openrouter_spending.reserve("a", 2.0)
+    openrouter_spending.record("a", 1.25)
+    assert openrouter_spending.spent_today() == 1.25
+    tomorrow = datetime.date.today() + datetime.timedelta(days=1)
+    monkeypatch.setattr(openrouter_spending.datetime, "date", SimpleNamespace(today=lambda: tomorrow))
+    assert openrouter_spending.spent_today() == 0
+
+
+@pytest.mark.parametrize("body, highest", [
+    ({"messages": [{"role": "user", "content": "a cat"}], "max_tokens": 1000}, 0.01),
+    ({"messages": [{"role": "user", "content": "a cat"}]}, None),
+    ({"messages": [{"role": "user", "content": [{"type": "image_url"}]}], "max_tokens": 1000}, None),
+    ({"messages": [], "max_tokens": 1000, "modalities": ["image", "text"]}, None),
+    ({"messages": [], "max_tokens": 1000, "web_search_options": {}}, None),
+])
+def test_text_price_is_known_when_the_answer_is_limited(body, highest):
+    price = openrouter_prices.text_price(body, {"prompt": "0.000001", "completion": "0.00001"})
+    assert price.get("max") == (pytest.approx(highest, abs=0.0002) if highest else None)

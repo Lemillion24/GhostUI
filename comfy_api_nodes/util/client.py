@@ -26,7 +26,7 @@ from comfy.model_management import (
 from comfy_api.latest import IO
 from server import PromptServer
 
-from . import openrouter, request_logger
+from . import openrouter, openrouter_spending, request_logger
 from ._helpers import (
     _retry_after_wait,
     default_base_url,
@@ -643,22 +643,40 @@ async def _openrouter_op_raw(
         raise openrouter.DryRun(cls, call)
     _openrouter_cost_by_execution.setdefault(cls, 0.0)
 
+    is_video = call.body is None or call.path == "/videos"
     if call.body is None:
+        request_id = call.path
         response = await sync_op_raw(
             cls, ApiEndpoint(path=call.path, headers=openrouter.auth_headers()), **request_options
         )
     else:
+        request_id = uuid.uuid4().hex
+        estimate = 0.0
+        if openrouter_spending.daily_budget():
+            from .openrouter_prices import max_cost  # it imports this module
+
+            estimate = await max_cost(cls, call)
+        openrouter_spending.reserve(request_id, estimate)
         headers = openrouter.auth_headers()
-        if call.path == "/videos":
+        if is_video:
             headers[IDEMPOTENCY_KEY_HEADER] = uuid.uuid4().hex
-        response = await sync_op_raw(
-            cls,
-            ApiEndpoint(path=f"{openrouter.OPENROUTER_API_BASE}{call.path}", method="POST", headers=headers),
-            data=call.body,
-            # Only video jobs have an idempotency key: resending anything else could be billed twice.
-            max_retries=3 if call.path == "/videos" else 0,
-            **request_options,
-        )
+        try:
+            response = await sync_op_raw(
+                cls,
+                ApiEndpoint(path=f"{openrouter.OPENROUTER_API_BASE}{call.path}", method="POST", headers=headers),
+                data=call.body,
+                # Only video jobs have an idempotency key: resending anything else could be billed twice.
+                max_retries=3 if is_video else 0,
+                **request_options,
+            )
+        except ProcessingInterrupted:
+            raise
+        except Exception:
+            openrouter_spending.record(request_id, 0.0)
+            raise
+        if is_video:  # the cost comes with the finished job, which the node may poll itself
+            openrouter_spending.rename(request_id, response["polling_url"])
+            request_id = response["polling_url"]
     if call.wait_for_video:
         response = await poll_op_raw(
             cls,
@@ -669,9 +687,11 @@ async def _openrouter_op_raw(
             queued_statuses=["pending"],
             max_poll_attempts=_ROUTER_MAX_POLL_ATTEMPTS,
         )
-        if response["status"] != "completed":
-            raise Exception(f"OpenRouter video generation failed: {response.get('error') or response['status']}")
     cost = (response.get("usage") or {}).get("cost") or 0.0
+    if not is_video or response["status"] in openrouter.FINISHED_VIDEO_STATUSES:
+        openrouter_spending.record(request_id, cost)
+    if call.wait_for_video and response["status"] != "completed":
+        raise Exception(f"OpenRouter video generation failed: {response.get('error') or response['status']}")
     _openrouter_cost_by_execution[cls] += cost
     if call.path == "/images":
         openrouter.last_image_costs[openrouter.image_settings(call.body)] = cost

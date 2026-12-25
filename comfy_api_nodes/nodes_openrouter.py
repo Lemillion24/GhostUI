@@ -280,6 +280,7 @@ def _build_request(
     seed: int,
     reasoning_effort: str | None,
     search_context_size: str | None,
+    max_tokens: int,
 ) -> OpenRouterChatRequest:
     reasoning_cfg: OpenRouterReasoningConfig | None = None
     if reasoning_effort and reasoning_effort != "off":
@@ -294,6 +295,7 @@ def _build_request(
         seed=seed if seed > 0 else None,
         reasoning=reasoning_cfg,
         web_search_options=web_search_cfg,
+        max_tokens=max_tokens or None,
     )
 
 
@@ -382,6 +384,15 @@ class OpenRouterLLMNode(IO.ComfyNode):
                     advanced=True,
                     tooltip="Foundational instructions that dictate the model's behavior.",
                 ),
+                IO.Int.Input(
+                    "max_tokens",
+                    default=0,
+                    min=0,
+                    max=1000000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Longest answer, including the reasoning, which also limits its price. Set to 0 to omit.",
+                ),
             ],
             outputs=[IO.String.Output()],
             hidden=[
@@ -403,6 +414,7 @@ class OpenRouterLLMNode(IO.ComfyNode):
         model: dict,
         seed: int,
         system_prompt: str = "",
+        max_tokens: int = 0,
     ) -> IO.NodeOutput:
         validate_string(prompt, strip_whitespace=True, min_length=1)
         slug: str = model["model"]
@@ -453,6 +465,7 @@ class OpenRouterLLMNode(IO.ComfyNode):
             seed=seed,
             reasoning_effort=reasoning_effort,
             search_context_size=search_context_size,
+            max_tokens=max_tokens,
         )
 
         response = await router_op(

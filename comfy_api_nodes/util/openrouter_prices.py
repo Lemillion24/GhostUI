@@ -6,6 +6,7 @@ decide the price, and it is never sent.
 
 import asyncio
 import functools
+import json
 import logging
 import re
 from io import BytesIO
@@ -115,9 +116,16 @@ def image_price(body: dict[str, Any], lines: list[dict[str, Any]]) -> dict[str, 
     return _estimate(min(prices) * count + references, max(prices + unsure) * count + references)
 
 
-def text_price(pricing: dict[str, Any]) -> dict[str, Any]:
-    prompt, completion = (_dollars(float(pricing[k]) * 1e6) for k in ("prompt", "completion"))
-    return {"text": f"{prompt} in, {completion} out /1M tokens"}
+def text_price(body: dict[str, Any], pricing: dict[str, Any]) -> dict[str, Any]:
+    prompt, completion = (float(pricing[k]) for k in ("prompt", "completion"))
+    text = json.dumps(body, ensure_ascii=False)
+    max_tokens = body.get("max_tokens") or body.get("max_output_tokens")
+    # Media and web searches are not billed like text.
+    has_media = "modalities" in body or re.search(r'"type": "(image|video|audio|file|input_(?!text))', text)
+    if not max_tokens or has_media or "web_search_options" in body:
+        return {"text": f"{_dollars(prompt * 1e6)} in, {_dollars(completion * 1e6)} out /1M tokens"}
+    highest = len(text.encode()) * prompt + max_tokens * completion  # a token is at least one byte
+    return {"text": f"up to {_dollars(highest)}", "min": 0.0, "max": highest}
 
 
 async def _request_price(cls: type[IO.ComfyNode], call: openrouter.OpenRouterCall) -> dict[str, Any] | None:
@@ -136,7 +144,13 @@ async def _request_price(cls: type[IO.ComfyNode], call: openrouter.OpenRouterCal
     catalog = await openrouter_catalog(cls, "", model)
     if model not in catalog:
         raise openrouter.NotOnOpenRouter(f"OpenRouter does not serve the model {model}.")
-    return text_price(catalog[model]["pricing"])
+    return text_price(call.body, catalog[model]["pricing"])
+
+
+async def max_cost(cls: type[IO.ComfyNode], call: openrouter.OpenRouterCall) -> float:
+    """US dollars, or 0 when only a rate is known."""
+    price = await _request_price(cls, call)
+    return price.get("max", 0.0) if price else 0.0
 
 
 @functools.cache

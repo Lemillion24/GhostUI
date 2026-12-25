@@ -54,6 +54,7 @@ class OpenRouterChatRequest(BaseModel):
     seed: int | None = Field(None)
     reasoning: OpenRouterReasoningConfig | None = Field(None)
     web_search_options: OpenRouterWebSearchOptions | None = Field(None)
+    max_tokens: int | None = Field(None)
     stream: bool = Field(False)
 
 

@@ -87,10 +87,7 @@ def image_settings(body: dict[str, Any]) -> tuple:
     return *(body.get(k) for k in settings), len(body.get("input_references", []))
 
 
-def get_api_key() -> str | None:
-    key = os.environ.get(API_KEY_ENV, "").strip()
-    if key:
-        return key
+def get_setting(name: str) -> Any:
     settings_path = os.path.join(folder_paths.get_user_directory(), "default", "comfy.settings.json")
     if not os.path.isfile(settings_path):
         return None
@@ -99,7 +96,11 @@ def get_api_key() -> str | None:
             settings = json.load(f)
         except ValueError:  # the file is being rewritten, or corrupted: AppSettings ignores it too
             return None
-    return (settings.get(API_KEY_SETTING) or "").strip() or None
+    return settings.get(name)
+
+
+def get_api_key() -> str | None:
+    return os.environ.get(API_KEY_ENV, "").strip() or (get_setting(API_KEY_SETTING) or "").strip() or None
 
 
 def auth_headers() -> dict[str, str]:

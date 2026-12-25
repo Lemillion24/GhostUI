@@ -98,6 +98,24 @@ app.registerExtension({
             attrs: { type: "password", autocomplete: "off" },
             defaultValue: "",
         },
+        {
+            id: "GhostUI.OpenRouter.DailyBudget",
+            category: ["OpenRouter", "Spending", "DailyBudget"],
+            name: "Daily budget in US dollars",
+            tooltip: "Partner nodes stop when the requests of the day would cost more. 0 means no limit.",
+            type: "number",
+            attrs: { min: 0, step: 0.5, maxFractionDigits: 2 },
+            defaultValue: 0,
+        },
+        {
+            id: "GhostUI.OpenRouter.AgentMaxCost",
+            category: ["OpenRouter", "Spending", "AgentMaxCost"],
+            name: "Highest cost of a workflow started by an agent, in US dollars",
+            tooltip: "Applies to the agents connected with MCP. 0 means that they cannot run partner nodes.",
+            type: "number",
+            attrs: { min: 0, step: 0.5, maxFractionDigits: 2 },
+            defaultValue: 0,
+        },
     ],
     async init() {
         const features = await (await api.fetchApi("/features")).json();
