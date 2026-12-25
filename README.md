@@ -101,6 +101,22 @@ GhostUI can run the partner nodes with your own [OpenRouter](https://openrouter.
 - The `OpenRouter LLM`, `OpenRouter Image` and `OpenRouter Video` nodes run OpenRouter models directly. In the image and video nodes, choose `other model` to type the id of a model that is not in the list.
 - Each partner node shows its OpenRouter price in dollars. The top bar shows the estimated total of the next run and what the last run cost.
 - For video generation, OpenRouter only accepts local video inputs with Gemini Omni, and local audio inputs with the HeyGen models.
+- `Settings > OpenRouter` also has a daily budget. It applies to every paid request, whether it comes from the interface, the API or an agent.
+
+## Claude Code, Codex and Hermes
+
+Agents can build and run workflows, look at the results and open workflows in your browser, through MCP. Use the Python of the environment where GhostUI is installed, and absolute paths:
+
+```
+claude mcp add --scope user ghostui -- /path/to/python /path/to/GhostUI/mcp_launcher.py
+codex mcp add ghostui -- /path/to/python /path/to/GhostUI/mcp_launcher.py
+hermes mcp add ghostui --command /path/to/python --args /path/to/GhostUI/mcp_launcher.py
+```
+
+- The launcher starts GhostUI on the first request and leaves it running. Options after `mcp_launcher.py`, such as `--port 8200`, go to GhostUI.
+- When you start GhostUI yourself, add `--enable-mcp`. Clients without the launcher can then use `http://127.0.0.1:8188/api/mcp`.
+- Agents cannot run partner nodes until you set their highest cost per workflow in `Settings > OpenRouter`. This limits the MCP tools only: an agent with a terminal can still use the API, where the daily budget applies.
+- Opening a template or a saved workflow needs GhostUI to be open in a browser.
 
 ## Troubleshooting
 

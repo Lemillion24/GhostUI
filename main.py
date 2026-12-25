@@ -282,6 +282,9 @@ import hook_breaker_ac10a0
 import comfy.memory_management
 import comfy.model_patcher
 
+if args.enable_mcp:
+    import app.mcp.server
+
 
 def dynamic_vram_supported():
     if comfy.model_management.is_nvidia():
@@ -665,6 +668,9 @@ def start_comfyui(asyncio_loop=None):
 
     cuda_malloc_warning()
     setup_database(asset_manager)
+
+    if args.enable_mcp:
+        app.mcp.server.add_routes(prompt_server)
 
     prompt_server.add_routes()
     hijack_progress(prompt_server)
