@@ -636,6 +636,8 @@ async def _openrouter_op_raw(
         mime_type = content_type if content_type.startswith("image/") else "image/png"
         body.setdefault(field_name, []).append(openrouter.bytes_to_data_url(mime_type, content))
     call = openrouter.translate(endpoint.method, endpoint.path, body)
+    # Without a seed, the same request may be meant to give another video.
+    video_request = openrouter_spending.video_request(call.body) if call.path == "/videos" and "seed" in call.body else None
     if call.path in ("/images", "/videos"):
         catalog = await openrouter_catalog(cls, call.path, call.body["model"])
         call.body = openrouter.fit_to_model(call.body, catalog)
@@ -649,6 +651,8 @@ async def _openrouter_op_raw(
         response = await sync_op_raw(
             cls, ApiEndpoint(path=call.path, headers=openrouter.auth_headers()), **request_options
         )
+    elif video_request and (response := await _find_paid_video(cls, video_request, **request_options)):
+        request_id = response["polling_url"]
     else:
         request_id = uuid.uuid4().hex
         estimate = 0.0
@@ -677,6 +681,8 @@ async def _openrouter_op_raw(
         if is_video:  # the cost comes with the finished job, which the node may poll itself
             openrouter_spending.rename(request_id, response["polling_url"])
             request_id = response["polling_url"]
+            if video_request:
+                openrouter_spending.keep_video(video_request, request_id)
     if call.wait_for_video:
         response = await poll_op_raw(
             cls,
@@ -688,8 +694,10 @@ async def _openrouter_op_raw(
             max_poll_attempts=_ROUTER_MAX_POLL_ATTEMPTS,
         )
     cost = (response.get("usage") or {}).get("cost") or 0.0
-    if not is_video or response["status"] in openrouter.FINISHED_VIDEO_STATUSES:
+    if not is_video:
         openrouter_spending.record(request_id, cost)
+    elif response["status"] in openrouter.FINISHED_VIDEO_STATUSES:
+        cost = openrouter_spending.record_video(request_id, cost)
     if call.wait_for_video and response["status"] != "completed":
         raise Exception(f"OpenRouter video generation failed: {response.get('error') or response['status']}")
     _openrouter_cost_by_execution[cls] += cost
@@ -697,6 +705,18 @@ async def _openrouter_op_raw(
         openrouter.last_image_costs[openrouter.image_settings(call.body)] = cost
     PromptServer.instance.send_sync("openrouter_cost", {"cost": cost}, PromptServer.instance.client_id)
     return call.convert(response)
+
+
+async def _find_paid_video(cls: type[IO.ComfyNode], video_request: str, **request_options) -> dict[str, Any] | None:
+    """The job of an earlier run for the same request, which was stopped or lost its result, unless the job failed."""
+    polling_url = openrouter_spending.find_video(video_request)
+    if polling_url is None:
+        return None
+    job = await sync_op_raw(cls, ApiEndpoint(path=polling_url, headers=openrouter.auth_headers()), **request_options)
+    if job["status"] in openrouter.FINISHED_VIDEO_STATUSES and job["status"] != "completed":
+        return None
+    logging.info("OpenRouter: this video was already requested in the last 24 hours, getting it without paying again.")
+    return job
 
 
 async def openrouter_catalog(cls: type[IO.ComfyNode], path: str, model: str) -> dict[str, dict[str, Any]]:

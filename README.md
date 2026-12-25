@@ -100,6 +100,7 @@ GhostUI can run the partner nodes with your own [OpenRouter](https://openrouter.
 - With a key, partner nodes never use the Comfy API. Nodes whose models OpenRouter does not serve (Kling, Runway, 3D, audio, upscalers...) stop with an error.
 - The `OpenRouter LLM`, `OpenRouter Image` and `OpenRouter Video` nodes run OpenRouter models directly. In the image and video nodes, choose `other model` to type the id of a model that is not in the list.
 - Each partner node shows its OpenRouter price in dollars. The top bar shows the estimated total of the next run and what the last run cost.
+- When a run stops before a paid video is received, running it again gets that video without paying twice, for 24 hours. Keep the same inputs, and the seed on `fixed`: another seed makes a new video.
 - For video generation, OpenRouter only accepts local video inputs with Gemini Omni, and local audio inputs with the HeyGen models.
 - `Settings > OpenRouter` also has a daily budget. It applies to every paid request, whether it comes from the interface, the API or an agent.
 

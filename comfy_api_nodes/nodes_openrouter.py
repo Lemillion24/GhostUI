@@ -625,7 +625,7 @@ def _seed_input() -> IO.Int.Input:
         default=42,
         min=0,
         max=2147483647,
-        control_after_generate=True,
+        control_after_generate=IO.ControlAfterGenerate.fixed,  # another seed is another paid request
         optional=True,
         tooltip="The same seed gives similar results. For the models that have no seed, "
         "changing the value only makes the node run again.",

@@ -2,6 +2,7 @@ import asyncio
 import base64
 import datetime
 import json
+import time
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -49,10 +50,11 @@ class FakeOpenRouter:
         if path in ("/images/models", "/videos/models"):
             return web.json_response({"data": MODELS[path.split("/")[1]]})
         self.auth.add(request.headers.get("Authorization"))
-        if path == "/videos/job/content":
+        if path.startswith("/videos/job") and path.endswith("/content"):
             return web.Response(body=b"video bytes")
-        job = {"id": "job", "polling_url": f"{openrouter.OPENROUTER_API_BASE}/videos/job", "status": "pending"}
-        if path == "/videos/job":
+        job_path = path if path.startswith("/videos/job") else f"/videos/job{len(self.requests) or ''}"
+        job = {"id": "job", "polling_url": f"{openrouter.OPENROUTER_API_BASE}{job_path}", "status": "pending"}
+        if path == job_path:
             job["status"] = self.video_statuses.pop(0)
             if job["status"] == "completed":
                 job |= {"unsigned_urls": [f"{job['polling_url']}/content"], "usage": {"cost": 0.5}}
@@ -288,6 +290,12 @@ def test_openrouter_node_options_are_unique(node_class):
     assert keys[-1] == "other model"
 
 
+@pytest.mark.parametrize("node_class", [OpenRouterImageNode, OpenRouterVideoNode])
+def test_running_again_keeps_the_seed(node_class):
+    [seed] = [i for i in node_class.define_schema().inputs if i.id == "seed"]
+    assert seed.as_dict()["control_after_generate"] == "fixed"
+
+
 def test_dry_run_sends_nothing(run, node):
     data = {"prompt": "a cat", "size": "auto", "quality": "high"}
 
@@ -390,6 +398,94 @@ def test_only_an_interrupted_request_keeps_its_estimate(run, node, set_budget, m
     with pytest.raises(type(error)):
         run(scenario)
     assert openrouter_spending.spent_today() == spent
+
+
+def seeded_video(node, seed=7, model="bytedance/seedance-2.0"):
+    data = {"model": model, "prompt": "a cat", "duration": 5, "seed": seed}
+    return router_op_raw(node, "openrouter/videos", data={k: v for k, v in data.items() if v is not None})
+
+
+def test_a_paid_video_is_not_requested_again(run, node, set_budget):
+    set_budget(1.2)  # not enough for the estimate of a second video
+    run.fake.video_statuses = ["completed"] * 3
+
+    async def scenario():
+        return [await seeded_video(node) for _ in range(2)]
+
+    first, second = run(scenario)
+    assert first == second
+    assert len(run.fake.requests) == 1
+    assert openrouter_spending.spent_today() == 0.5
+    assert [cost["cost"] for _, cost in run.costs] == [0.5, 0.0]
+
+
+@pytest.mark.parametrize("seeds", [(7, 8), (None, None)])
+def test_another_video_is_requested_and_paid(run, node, seeds):
+    run.fake.video_statuses = ["completed"] * 2
+
+    async def scenario():
+        for seed in seeds:
+            await seeded_video(node, seed, "alibaba/wan-3.0")
+
+    run(scenario)
+    assert len(run.fake.requests) == 2
+    assert run.fake.requests[0] == run.fake.requests[1]  # this model does not support seeds
+    assert [cost["cost"] for _, cost in run.costs] == [0.5, 0.5]
+
+
+def test_a_video_is_found_after_an_interruption(run, node, monkeypatch):
+    run.fake.video_statuses = ["in_progress", "completed"]
+
+    async def interrupted(*args, **options):
+        raise ProcessingInterrupted("stopped")
+
+    async def scenario():
+        with monkeypatch.context() as patch, pytest.raises(ProcessingInterrupted):
+            patch.setattr(client, "poll_op_raw", interrupted)
+            await seeded_video(node)
+        await seeded_video(node)
+
+    run(scenario)
+    assert len(run.fake.requests) == 1
+    assert openrouter_spending.spent_today() == 0.5
+    assert run.costs == [("openrouter_cost", {"cost": 0.5})]
+
+
+def test_a_failed_video_is_requested_again(run, node):
+    run.fake.video_statuses = ["failed", "failed", "completed"]
+
+    async def scenario():
+        with pytest.raises(Exception, match="blocked by the provider"):
+            await seeded_video(node)
+        await seeded_video(node)
+
+    run(scenario)
+    assert len(run.fake.requests) == 2
+
+
+def test_a_video_that_openrouter_deleted_is_requested_again(run, node, monkeypatch):
+    run.fake.video_statuses = ["completed"] * 2
+
+    async def scenario():
+        await seeded_video(node)
+        tomorrow = time.time() + 24 * 3600
+        monkeypatch.setattr(openrouter_spending, "time", SimpleNamespace(time=lambda: tomorrow))
+        await seeded_video(node)
+
+    run(scenario)
+    assert len(run.fake.requests) == 2
+
+
+def test_a_node_that_polls_itself_gets_the_paid_video(run, node):
+    data = {"model": "dreamina-seedance-2-0-260128", "content": [{"type": "text", "text": "a cat"}], "duration": 5, "seed": 7}
+    run.fake.video_statuses = ["in_progress"]
+
+    async def scenario():
+        return [await sync_op_raw(node, ApiEndpoint(SEEDANCE_TASKS, "POST"), data=data) for _ in range(2)]
+
+    first, second = run(scenario)
+    assert first == second
+    assert len(run.fake.requests) == 1
 
 
 def test_spending_is_kept_for_one_day(monkeypatch):
